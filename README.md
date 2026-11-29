@@ -269,6 +269,7 @@ Status glyphs: `●` running · `◆` waiting for you · `○` idle · `✕` err
 pebl add ~/code/api          # add a project
 pebl new api -n fix-login -p "fix the login redirect"
 pebl ls                      # project, session, status, age (tab separated)
+pebl adopt                   # copy the newest plain claude conversation in this folder into pebl and open it
 pebl update                  # get the latest pebl from GitHub; sessions keep running
 pebl reload                  # restart pebl's own panes on the installed version
 pebl chime                   # hear the notification sounds

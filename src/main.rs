@@ -70,6 +70,20 @@ enum Cmd {
         #[arg(long, short, help = "First prompt to send")]
         prompt: Option<String>,
     },
+    #[command(
+        about = "Move a Claude Code conversation into pebl and open it (default: the one running this command, else the newest in this folder)"
+    )]
+    Adopt {
+        #[arg(help = "Project folder (default: the current directory)")]
+        path: Option<std::path::PathBuf>,
+        #[arg(
+            long,
+            help = "Claude session id to move (default: $CLAUDE_CODE_SESSION_ID, else the newest in that folder)"
+        )]
+        id: Option<String>,
+        #[arg(long, help = "Don't open the pebl window afterwards")]
+        no_open: bool,
+    },
     #[command(about = "List sessions with status (tab separated)")]
     Ls,
     #[command(
@@ -310,6 +324,7 @@ fn run(cli: Cli) -> Result<()> {
             name.unwrap_or_default(),
             prompt.unwrap_or_default(),
         ])?),
+        Some(Cmd::Adopt { path, id, no_open }) => adopt(path, id, no_open),
         Some(Cmd::Checks { path }) => show_checks(path),
         Some(Cmd::Recipe { action }) => match action {
             RecipeCmd::Ls => {
@@ -762,6 +777,38 @@ fn ensure_daemon() -> Result<Tmux> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(t)
+}
+
+fn adopt(path: Option<std::path::PathBuf>, id: Option<String>, no_open: bool) -> Result<()> {
+    let cwd = match path {
+        Some(p) => p,
+        None => std::env::current_dir()?,
+    };
+    let cwd = std::fs::canonicalize(&cwd).with_context(|| cwd.display().to_string())?;
+    let from_claude = std::env::var("CLAUDE_CODE_SESSION_ID")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let id = match id.or(from_claude) {
+        Some(id) => id,
+        None => {
+            let mut roots = profile::project_roots(&profile::load());
+            if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR") {
+                roots.push(std::path::PathBuf::from(dir).join("projects"));
+            }
+            history::newest_in(&roots, &cwd).ok_or_else(|| {
+                anyhow::anyhow!("no Claude Code conversation found for {}", cwd.display())
+            })?
+        }
+    };
+    let reply = ctl_started(&["adopt".into(), id, cwd.display().to_string()])?;
+    if let Some(e) = reply.strip_prefix("error: ") {
+        bail!("{e}");
+    }
+    println!("moved \"{reply}\" into pebl as a copy; the original conversation is untouched");
+    if no_open {
+        return Ok(());
+    }
+    hotkey::summon(config::load(&paths::config())?.terminal.as_deref())
 }
 
 fn ctl_started(args: &[String]) -> Result<String> {

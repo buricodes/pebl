@@ -93,6 +93,30 @@ pub fn transcript_in(roots: &[PathBuf], claude_id: &str) -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
+pub fn project_slug(cwd: &Path) -> String {
+    cwd.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+pub fn newest_in(roots: &[PathBuf], cwd: &Path) -> Option<String> {
+    let slug = project_slug(cwd);
+    roots
+        .iter()
+        .flat_map(|r| std::fs::read_dir(r.join(&slug)))
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .filter_map(|p| {
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((t, p))
+        })
+        .max_by_key(|(t, _)| *t)
+        .and_then(|(_, p)| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+}
+
 pub fn read_title(path: &Path, offset: u64) -> (Option<String>, u64) {
     let Ok(mut f) = std::fs::File::open(path) else {
         return (None, offset);
@@ -243,6 +267,24 @@ pub fn read_tokens(path: &Path, offset: u64, t: &mut Tokens) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn newest_in_picks_the_latest_conversation_for_a_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = Path::new("/Users/sam/code/my_app.v2");
+        assert_eq!(project_slug(cwd), "-Users-sam-code-my-app-v2");
+        let a = tmp.path().join("a");
+        let b = tmp.path().join("b");
+        for r in [&a, &b] {
+            std::fs::create_dir_all(r.join(project_slug(cwd))).unwrap();
+        }
+        std::fs::write(a.join(project_slug(cwd)).join("old.jsonl"), "{}").unwrap();
+        std::fs::write(b.join(project_slug(cwd)).join("notes.txt"), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(b.join(project_slug(cwd)).join("new.jsonl"), "{}").unwrap();
+        assert_eq!(newest_in(&[a.clone(), b], cwd).as_deref(), Some("new"));
+        assert_eq!(newest_in(&[a], Path::new("/elsewhere")), None);
+    }
 
     #[test]
     fn finds_recent_folders_with_counts() {

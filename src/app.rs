@@ -499,6 +499,7 @@ impl<B: SessionBackend + UiBackend> App<B> {
             }
             ["new", project, name, prompt] => self.new_from_cli(project, name, prompt),
             ["resume", sid] => self.resume(sid).map(|_| "ok".into()),
+            ["adopt", claude_id, cwd] => self.adopt(claude_id, cwd),
             ["ls"] => Ok(self.ls()),
             ["split"] => self.open_column().map(|_| String::new()),
             ["reply", sid, text] => {
@@ -873,13 +874,7 @@ impl<B: SessionBackend + UiBackend> App<B> {
             self.set_focus(Focus::Main);
             return;
         }
-        if let Some(p) = self
-            .st
-            .projects
-            .iter()
-            .find(|p| cwd.starts_with(&p.path))
-            .cloned()
-        {
+        if let Some(p) = self.st.project_holding(&cwd).cloned() {
             let first = self.st.sessions_of(&p.id).next().map(|s| s.id.clone());
             match first {
                 Some(sid) => self.activate(&sid),
@@ -1870,12 +1865,20 @@ impl<B: SessionBackend + UiBackend> App<B> {
     }
 
     fn resume(&mut self, sid: &str) -> Result<()> {
+        self.resume_as(sid, false)
+    }
+
+    fn resume_as(&mut self, sid: &str, fork: bool) -> Result<()> {
         let s = self
             .st
             .session(sid)
             .cloned()
             .ok_or_else(|| anyhow!("no such session"))?;
-        let argv = self.claude_argv(&s, "", self.transcript(&s.claude_id).is_some());
+        let found = self.transcript(&s.claude_id).is_some();
+        let mut argv = self.claude_argv(&s, "", found);
+        if fork && found {
+            argv.push("--fork-session".into());
+        }
         let spec = self.spec(&s, argv);
         let pane = match &s.pane {
             Some(p) => {
@@ -2830,11 +2833,35 @@ impl<B: SessionBackend + UiBackend> App<B> {
     }
 
     fn open_hit(&mut self, hit: &crate::search::Hit) -> Result<()> {
+        self.take_over(&hit.id, hit.cwd.clone(), &hit.title, false)
+            .map(|_| ())
+    }
+
+    fn adopt(&mut self, claude_id: &str, cwd: &str) -> Result<String> {
+        let cwd = std::fs::canonicalize(untilde(cwd)).map_err(|e| anyhow!("{cwd}: {e}"))?;
+        let title = self
+            .transcript(claude_id)
+            .and_then(|p| history::read_title(&p, 0).0)
+            .unwrap_or_else(|| crate::model::folder_name(&cwd));
+        let name = self.take_over(claude_id, Some(cwd), &title, true)?;
+        if let Some(s) = self.st.sessions.iter().find(|s| s.claude_id == claude_id) {
+            self.open_on_launch = Some((s.id.clone(), Instant::now()));
+        }
+        Ok(name)
+    }
+
+    fn take_over(
+        &mut self,
+        claude_id: &str,
+        cwd: Option<PathBuf>,
+        title: &str,
+        fork: bool,
+    ) -> Result<String> {
         if let Some(s) = self
             .st
             .sessions
             .iter()
-            .find(|s| s.claude_id == hit.id)
+            .find(|s| s.claude_id == claude_id)
             .cloned()
         {
             let live = s.pane.as_ref().is_some_and(|p| !self.dead.contains(p));
@@ -2845,26 +2872,25 @@ impl<B: SessionBackend + UiBackend> App<B> {
             }
             self.sync_main();
             self.set_focus(Focus::Main);
-            return Ok(());
+            return Ok(s.name);
         }
-        let cwd = hit
-            .cwd
-            .clone()
+        let cwd = cwd
             .filter(|c| c.is_dir())
             .ok_or_else(|| anyhow!("that conversation's folder no longer exists"))?;
-        let pid = match self.st.projects.iter().find(|p| cwd.starts_with(&p.path)) {
+        let pid = match self.st.project_holding(&cwd) {
             Some(p) => p.id.clone(),
             None => self.st.add_project(cwd.clone(), None),
         };
         let sid = self.st.fresh_id("s");
         let profile = self
-            .transcript(&hit.id)
+            .transcript(claude_id)
             .and_then(|p| crate::profile::holding(&self.env.profiles, &p));
+        let name: String = title.chars().take(40).collect();
         self.st.sessions.push(Session {
             id: sid.clone(),
             project: pid,
-            name: hit.title.chars().take(40).collect(),
-            claude_id: hit.id.clone(),
+            name: name.clone(),
+            claude_id: claude_id.to_string(),
             pane: None,
             cwd,
             worktree: None,
@@ -2875,10 +2901,10 @@ impl<B: SessionBackend + UiBackend> App<B> {
             reviews: None,
             profile,
         });
-        self.resume(&sid)?;
+        self.resume_as(&sid, fork)?;
         self.sync_main();
         self.set_focus(Focus::Main);
-        Ok(())
+        Ok(name)
     }
 
     fn search_view(
@@ -2891,10 +2917,7 @@ impl<B: SessionBackend + UiBackend> App<B> {
         use crate::view::{SearchRow, SearchView};
         let pname = |cwd: &Option<PathBuf>| {
             let cwd = cwd.as_deref();
-            self.st
-                .projects
-                .iter()
-                .find(|p| cwd.is_some_and(|c| c.starts_with(&p.path)))
+            cwd.and_then(|c| self.st.project_holding(c))
                 .map(|p| p.name.clone())
                 .or_else(|| {
                     cwd.and_then(|c| c.file_name())
@@ -5884,6 +5907,52 @@ mod tests {
         a.env.home = home.clone();
         a.env.profiles = crate::profile::Profiles::from([("work".into(), work)]);
         home
+    }
+
+    #[test]
+    fn adopt_forks_an_outside_conversation_into_a_pebl_session() {
+        let (mut a, d) = app();
+        let home = with_accounts(&mut a, &d);
+        let cwd = std::fs::canonicalize(d.path()).unwrap();
+        let folder = home
+            .join(".claude-work/projects")
+            .join(crate::history::project_slug(&cwd));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("outside-id.jsonl"), "{}\n").unwrap();
+
+        let reply = a.handle_ctl(&[
+            "adopt".into(),
+            "outside-id".into(),
+            cwd.display().to_string(),
+        ]);
+        assert!(!reply.starts_with("error"), "{reply}");
+        let s = a.st.sessions[0].clone();
+        assert_eq!(s.claude_id, "outside-id");
+        assert_eq!(s.cwd, cwd);
+        assert_eq!(s.profile.as_deref(), Some("work"));
+        let log = a.be.log.borrow().join("\n");
+        assert!(log.contains("--resume outside-id"), "{log}");
+        assert!(log.contains("--fork-session"), "{log}");
+        assert_eq!(
+            a.open_on_launch.as_ref().map(|(sid, _)| sid.as_str()),
+            Some(s.id.as_str())
+        );
+
+        a.handle_hook(
+            &s.id,
+            "SessionStart",
+            &serde_json::json!({"session_id": "forked-id"}),
+        );
+        assert_eq!(a.st.sessions[0].claude_id, "forked-id");
+
+        a.be.log.borrow_mut().clear();
+        a.handle_ctl(&[
+            "adopt".into(),
+            "forked-id".into(),
+            cwd.display().to_string(),
+        ]);
+        assert_eq!(a.st.sessions.len(), 1);
+        assert!(!a.be.log.borrow().join("\n").contains("--fork-session"));
     }
 
     #[test]
